@@ -5,16 +5,35 @@ const WEBHOOK = process.env.DISCORD_WEBHOOK;
 const STATE_FILE = "state.json";
 
 const APPS = [
-  { id: 271590, name: "GTA V Legacy" },
-  { id: 3240220, name: "GTA V Enhanced" }
+  {
+    id: 271590,
+    name: "GTA V Legacy",
+    steamdb: "https://steamdb.info/app/271590/history/"
+  },
+  {
+    id: 3240220,
+    name: "GTA V Enhanced",
+    steamdb: "https://steamdb.info/app/3240220/history/"
+  }
 ];
 
 const ROCKSTAR_QUERY = `
-query NewswireList($locale: String!, $page: Int!, $limit: Int) {
-  posts(page: $page, locale: $locale, limit: $limit) {
-    results { id: id_hash url title created }
+query NewswireList($locale: String!, $limit: Int) {
+  posts(locale: $locale, limit: $limit) {
+    results {
+      id
+      title
+      url
+      created
+    }
   }
 }`;
+
+const COLORS = {
+  rockstar: 0xF0A500,
+  steam: 0x174B78,
+  test: 0x2ECC71
+};
 
 function loadState() {
   try {
@@ -24,119 +43,269 @@ function loadState() {
   }
 }
 
-async function send(title, description, url, color = 0xE5A00D) {
-  const response = await fetch(WEBHOOK, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      username: "GTA 5 Updates",
-      embeds: [{
-        title: title.slice(0, 250),
-        description: description.slice(0, 3500),
-        url,
-        color,
-        timestamp: new Date().toISOString(),
-        footer: { text: "GTA 5 Updates • Automated tracker" }
-      }]
-    })
+function saveState(state) {
+  fs.writeFileSync(
+    STATE_FILE,
+    JSON.stringify(state, null, 2)
+  );
+}
+
+function cleanHTML(value = "") {
+  return value
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+async function fetchJSON(url, options = {}) {
+  const response = await fetch(url, {
+    ...options,
+    signal: AbortSignal.timeout(20000)
   });
 
   if (!response.ok) {
-    throw new Error(`Discord error: ${response.status}`);
+    throw new Error(
+      `HTTP ${response.status}: ${url}`
+    );
+  }
+
+  return response.json();
+}
+
+async function send(
+  title,
+  description,
+  url,
+  color = COLORS.rockstar,
+  timestamp = new Date()
+) {
+  if (!WEBHOOK) {
+    throw new Error("DISCORD_WEBHOOK secret is missing");
+  }
+
+  const payload = {
+    username: "GTA 5 Updates",
+    embeds: [{
+      title: title.slice(0, 256),
+      description: description.slice(0, 4000),
+      url,
+      color,
+      timestamp: new Date(timestamp).toISOString(),
+      footer: {
+        text: "GTA 5 Updates • Automated Tracker"
+      }
+    }]
+  };
+
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const response = await fetch(WEBHOOK, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload)
+    });
+
+    if (response.ok || response.status === 204) {
+      console.log(`Discord notification sent: ${title}`);
+      return;
+    }
+
+    if (response.status === 429 && attempt < 4) {
+      const data = await response.json();
+      const delay = Math.ceil(
+        (data.retry_after || 2) * 1000
+      );
+
+      console.log(`Discord rate limit. Waiting ${delay}ms`);
+      await new Promise(resolve => setTimeout(resolve, delay));
+      continue;
+    }
+
+    throw new Error(
+      `Discord webhook error: ${response.status}`
+    );
   }
 }
 
 async function getRockstar() {
-  const response = await fetch("https://graph.rockstargames.com/", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "User-Agent": "GTA5-Discord-Updates"
-    },
-    body: JSON.stringify({
-      query: ROCKSTAR_QUERY,
-      variables: { locale: "en_us", page: 1, limit: 30 }
-    })
-  });
+  console.log("Checking Rockstar Newswire...");
 
-  if (!response.ok) throw new Error("Rockstar API unavailable");
+  const json = await fetchJSON(
+    "https://graph.rockstargames.com/",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "User-Agent": "GTA5-Discord-Updates"
+      },
+      body: JSON.stringify({
+        query: ROCKSTAR_QUERY,
+        variables: {
+          locale: "en_us",
+          limit: 30
+        }
+      })
+    }
+  );
 
-  const json = await response.json();
-  if (json.errors) throw new Error("Rockstar GraphQL error");
+  if (json.errors || !json.data?.posts?.results) {
+    throw new Error(
+      "Invalid Rockstar response: " +
+      JSON.stringify(json.errors || json)
+    );
+  }
 
-  return json.data.posts.results.map(item => ({
-    id: `rockstar-${item.id}`,
-    title: item.title,
-    url: item.url.startsWith("http")
+  return json.data.posts.results.map(item => {
+    const articleURL = item.url.startsWith("http")
       ? item.url
-      : `https://www.rockstargames.com${item.url}`,
-    description: "New Rockstar Games Newswire article."
-  }));
+      : `https://www.rockstargames.com${item.url}`;
+
+    return {
+      id: `rockstar-${item.id || item.url}`,
+      title: item.title || "Rockstar Newswire Update",
+      url: articleURL,
+      description: "New official Rockstar Games Newswire article.",
+      source: "rockstar",
+      timestamp: item.created || new Date().toISOString()
+    };
+  });
 }
 
 async function getSteam(app) {
+  console.log(`Checking ${app.name}...`);
+
   const url = new URL(
     "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/"
   );
 
   url.searchParams.set("appid", app.id);
-  url.searchParams.set("count", "10");
-  url.searchParams.set("maxlength", "500");
-  url.searchParams.set("feeds", "steam_community_announcements");
+  url.searchParams.set("count", "20");
+  url.searchParams.set("maxlength", "1500");
 
-  const response = await fetch(url);
+  const json = await fetchJSON(url);
 
-  if (!response.ok) throw new Error(`Steam API error: ${app.name}`);
+  const news = json.appnews?.newsitems || [];
 
-  const json = await response.json();
-
-  return (json.appnews.newsitems || []).map(item => ({
+  return news.map(item => ({
     id: `steam-${app.id}-${item.gid}`,
     title: `[${app.name}] ${item.title}`,
     url: item.url,
-    description:
-      (item.contents || "").replace(/<[^>]*>/g, "").slice(0, 700) ||
+    description: cleanHTML(item.contents) ||
       "New Steam announcement.",
-    steamdb: `https://steamdb.info/app/${app.id}/history/`
+    source: "steam",
+    steamdb: app.steamdb,
+    timestamp: item.date
+      ? new Date(item.date * 1000).toISOString()
+      : new Date().toISOString()
   }));
 }
 
 async function main() {
-  if (!WEBHOOK) throw new Error("DISCORD_WEBHOOK secret is missing");
+  console.log("================================");
+  console.log("       GTA 5 UPDATE TRACKER");
+  console.log("================================");
+
+  if (!WEBHOOK) {
+    throw new Error("Missing DISCORD_WEBHOOK secret!");
+  }
 
   const state = loadState();
+
   const firstRun = !state.initialized;
+
+  // Optional one-time webhook test:
+  if (process.env.SEND_TEST === "true") {
+    await send(
+      "GTA 5 Updates - TEST",
+      "Discord webhook is working successfully!",
+      "https://www.rockstargames.com/newswire",
+      COLORS.test
+    );
+  }
+
   const sources = [];
 
+  // Rockstar Newswire
   sources.push(await getRockstar());
 
+  // Steam announcements
   for (const app of APPS) {
     sources.push(await getSteam(app));
   }
 
   const all = sources.flat();
-  const fresh = all.filter(item => !state[item.id]);
 
+  console.log(`Total articles found: ${all.length}`);
+
+  // First execution: save existing articles without
+  // sending old notifications.
   if (firstRun) {
-    for (const item of all) state[item.id] = true;
-    state.initialized = true;
-    console.log("Initial setup: existing posts saved, no old news sent.");
-  } else {
-    for (const item of fresh) {
-      const description = item.steamdb
-        ? `${item.description}\n\n[SteamDB History](${item.steamdb})`
-        : item.description;
-
-      await send(item.title, description, item.url);
+    for (const item of all) {
       state[item.id] = true;
-      console.log(`Sent: ${item.title}`);
     }
+
+    state.initialized = true;
+    saveState(state);
+
+    console.log(
+      "Initial setup complete. Existing articles saved."
+    );
+
+    return;
   }
 
-  fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2));
+  // Find articles that have not been sent before.
+  const fresh = all
+    .filter(item => !state[item.id])
+    .sort((a, b) =>
+      new Date(a.timestamp) - new Date(b.timestamp)
+    );
+
+  console.log(`New articles: ${fresh.length}`);
+
+  for (const item of fresh) {
+    let description = item.description;
+
+    if (item.steamdb) {
+      description +=
+        `\n\n**SteamDB:** ${item.steamdb}`;
+    }
+
+    const color = item.source === "steam"
+      ? COLORS.steam
+      : COLORS.rockstar;
+
+    await send(
+      item.title,
+      description || "New GTA 5 update.",
+      item.url,
+      color,
+      item.timestamp
+    );
+
+    // Save only after successful Discord delivery.
+    state[item.id] = true;
+    saveState(state);
+
+    // Avoid sending too many requests at once.
+    await new Promise(resolve =>
+      setTimeout(resolve, 1200)
+    );
+  }
+
+  console.log("Update check completed successfully.");
 }
 
 main().catch(error => {
-  console.error(error);
+  console.error("TRACKER ERROR:", error);
   process.exit(1);
 });
