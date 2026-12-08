@@ -130,8 +130,10 @@ async function send(
       continue;
     }
 
+    const errorDetails = await response.text();
+
     throw new Error(
-      `Discord webhook error: ${response.status}`
+      `Discord webhook error: ${response.status} - ${errorDetails}`
     );
   }
 }
@@ -243,6 +245,19 @@ async function main() {
   }
 
   const all = sources.flat();
+
+  // Save all existing articles without sending notifications.
+  if (process.env.BASELINE_ONLY === "true") {
+    for (const item of all) {
+      state[item.id] = true;
+    }
+  
+    state.initialized = true;
+    saveState(state);
+  
+    console.log(`Baseline saved: ${all.length} existing articles.`);
+    return;
+  }
 
   console.log(`Total articles found: ${all.length}`);
 
