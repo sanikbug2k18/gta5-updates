@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+env:
+  DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+  BASELINE_ONLY: "true"
+
 jobs:
   check-updates:
     runs-on: ubuntu-latest
