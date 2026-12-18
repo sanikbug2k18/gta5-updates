@@ -35,6 +35,21 @@ const COLORS = {
   test: 0x2ECC71
 };
 
+function truncateText(value, maxLength) {
+  if (value.length <= maxLength) {
+    return value;
+  }
+
+  let end = maxLength - 1;
+  const lastCodeUnit = value.charCodeAt(end - 1);
+
+  if (lastCodeUnit >= 0xD800 && lastCodeUnit <= 0xDBFF) {
+    end--;
+  }
+
+  return `${value.slice(0, end)}…`;
+}
+
 function loadState() {
   try {
     return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
@@ -105,37 +120,69 @@ async function send(
     }]
   };
 
-  for (let attempt = 1; attempt <= 4; attempt++) {
-    const response = await fetch(WEBHOOK, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(payload)
-    });
+  async function post(body) {
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      const response = await fetch(WEBHOOK, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(body)
+      });
 
-    if (response.ok || response.status === 204) {
-      console.log(`Discord notification sent: ${title}`);
-      return;
-    }
+      if (response.ok || response.status === 204) {
+        return;
+      }
 
-    if (response.status === 429 && attempt < 4) {
-      const data = await response.json();
-      const delay = Math.ceil(
-        (data.retry_after || 2) * 1000
+      if (response.status === 429 && attempt < 4) {
+        const data = await response.json();
+        const delay = Math.ceil(
+          (data.retry_after || 2) * 1000
+        );
+
+        console.log(`Discord rate limit. Waiting ${delay}ms`);
+        await new Promise(resolve => setTimeout(resolve, delay));
+        continue;
+      }
+
+      const error = new Error(
+        `Discord webhook error: ${response.status} - ${await response.text()}`
       );
+      error.status = response.status;
+      throw error;
+    }
+  }
 
-      console.log(`Discord rate limit. Waiting ${delay}ms`);
-      await new Promise(resolve => setTimeout(resolve, delay));
-      continue;
+  try {
+    await post(payload);
+  } catch (error) {
+    if (error.status !== 400) {
+      throw error;
     }
 
-    const errorDetails = await response.text();
+    const fallbackPayload = {
+      username: "GTA 5 Updates",
+      allowed_mentions: { parse: [] },
+      content: truncateText(
+        [title, url, description].filter(Boolean).join("\n"),
+        2000
+      )
+    };
 
-    throw new Error(
-      `Discord webhook error: ${response.status} - ${errorDetails}`
-    );
+    try {
+      await post(fallbackPayload);
+    } catch (fallbackError) {
+      throw new Error(
+        `${error.message}; plain-text fallback failed: ${fallbackError.message}`,
+        { cause: fallbackError }
+      );
+    }
+
+    console.log(`Discord notification sent as plain text: ${title}`);
+    return;
   }
+
+  console.log(`Discord notification sent: ${title}`);
 }
 
 async function getRockstar() {
